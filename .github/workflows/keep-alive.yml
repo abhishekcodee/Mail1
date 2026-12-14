@@ -1,0 +1,20 @@
+# Render's free web service sleeps after ~15 min without HTTP traffic, which also pauses the
+# background sender. This workflow wakes it every 10 minutes so running/scheduled campaigns keep going.
+# Enable it by adding repository settings -> Secrets and variables -> Actions:
+#   variable BACKEND_URL = https://<your-service>.onrender.com
+#   secret   CRON_SECRET = the CRON_SECRET value from Render
+name: Keep backend awake
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    if: ${{ vars.BACKEND_URL != '' }}
+    steps:
+      - name: Wake backend and process campaigns
+        run: |
+          curl -fsS --retry 3 --retry-delay 20 --max-time 90 \
+            -X POST -H "X-Cron-Secret: ${{ secrets.CRON_SECRET }}" "${{ vars.BACKEND_URL }}/api/cron/tick"

@@ -1,0 +1,222 @@
+"""SMTP delivery. Every message is addressed to exactly ONE recipient (no CC / BCC)."""
+import smtplib
+import socket
+import ssl
+from dataclasses import dataclass
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid, formatdate
+
+from flask import current_app
+
+from app.database import db
+from app.models import SmtpSettings, utcnow
+from app.utils.crypto import decrypt
+
+
+@dataclass
+class SmtpConfig:
+    host: str
+    port: int
+    username: str
+    password: str
+    security: str  # starttls | ssl | none
+    sender_name: str
+    sender_email: str
+    daily_limit: int
+    source: str
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(self.host and self.port and self.sender_email and (self.username == "" or self.password))
+
+
+class TemporarySendError(Exception):
+    """Failure that may succeed later (network, 4xx, throttling)."""
+
+
+class PermanentSendError(Exception):
+    """Failure that will not succeed by retrying (5xx, rejected recipient)."""
+
+
+class SmtpConnectError(TemporarySendError):
+    """Could not reach / talk to the SMTP server: a job-level problem, not the recipient's."""
+
+
+class SmtpAuthError(PermanentSendError):
+    """Credentials rejected: stop the whole campaign instead of failing every recipient."""
+
+
+def get_smtp_config(user_id: int) -> SmtpConfig:
+    cfg = current_app.config
+    row = db.session.query(SmtpSettings).filter_by(user_id=user_id).first()
+    if row:
+        return SmtpConfig(
+            host=row.host, port=row.port, username=row.username, password=decrypt(row.password_encrypted),
+            security=row.security, sender_name=row.sender_name, sender_email=row.sender_email or row.username,
+            daily_limit=row.daily_limit, source="database",
+        )
+    return SmtpConfig(
+        host=cfg["SMTP_HOST"], port=cfg["SMTP_PORT"], username=cfg["SMTP_USERNAME"], password=cfg["SMTP_PASSWORD"],
+        security="ssl" if cfg["SMTP_PORT"] == 465 else "starttls", sender_name=cfg["SMTP_SENDER_NAME"],
+        sender_email=cfg["SMTP_SENDER_EMAIL"] or cfg["SMTP_USERNAME"], daily_limit=cfg["DEFAULT_DAILY_LIMIT"],
+        source="environment",
+    )
+
+
+def public_config(user_id: int) -> dict:
+    """SMTP settings safe to return to the browser (password never included)."""
+    row = db.session.query(SmtpSettings).filter_by(user_id=user_id).first()
+    if row:
+        return row.to_dict()
+    c = get_smtp_config(user_id)
+    return {
+        "host": c.host, "port": c.port, "username": c.username, "has_password": bool(c.password),
+        "security": c.security, "sender_name": c.sender_name, "sender_email": c.sender_email,
+        "daily_limit": c.daily_limit, "verified_at": None, "updated_at": None, "source": "environment",
+    }
+
+
+class SmtpSender:
+    """Keeps one SMTP connection open across a batch of individual sends."""
+
+    def __init__(self, config: SmtpConfig, timeout: int | None = None):
+        self.config = config
+        self.timeout = timeout or current_app.config.get("SMTP_TIMEOUT", 30)
+        self._conn: smtplib.SMTP | None = None
+
+    def connect(self):
+        c = self.config
+        try:
+            if c.security == "ssl":
+                conn = smtplib.SMTP_SSL(c.host, c.port, timeout=self.timeout, context=ssl.create_default_context())
+            else:
+                conn = smtplib.SMTP(c.host, c.port, timeout=self.timeout)
+                conn.ehlo()
+                if c.security == "starttls":
+                    conn.starttls(context=ssl.create_default_context())
+                    conn.ehlo()
+            if c.username:
+                conn.login(c.username, c.password)
+        except smtplib.SMTPAuthenticationError as exc:
+            raise SmtpAuthError(_smtp_err_text(exc, "Authentication failed. For Gmail use a 16-character App Password.")) from exc
+        except (smtplib.SMTPException, OSError, socket.timeout, ssl.SSLError) as exc:
+            raise SmtpConnectError(f"Could not connect to {c.host}:{c.port} - {exc}") from exc
+        self._conn = conn
+        return conn
+
+    def close(self):
+        if self._conn is not None:
+            try:
+                self._conn.quit()
+            except Exception:  # noqa: BLE001 - closing a broken connection
+                pass
+            self._conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def build_message(self, *, to_email: str, to_name: str = "", subject: str, html: str, text: str,
+                      sender_name: str = "", sender_email: str = "", reply_to: str = "") -> EmailMessage:
+        c = self.config
+        from_email = sender_email or c.sender_email or c.username
+        msg = EmailMessage()
+        msg["From"] = formataddr((sender_name or c.sender_name or "", from_email))
+        msg["To"] = formataddr((to_name, to_email)) if to_name else to_email
+        msg["Subject"] = subject
+        msg["Date"] = formatdate(localtime=False)
+        msg["Message-ID"] = make_msgid(domain=from_email.split("@")[-1] if "@" in from_email else None)
+        if reply_to:
+            msg["Reply-To"] = reply_to
+        msg["List-Unsubscribe"] = f"<mailto:{reply_to or from_email}?subject=unsubscribe>"
+        msg.set_content(text or " ")
+        if html:
+            msg.add_alternative(_wrap_html(html), subtype="html")
+        return msg
+
+    def send(self, msg: EmailMessage) -> str:
+        """Send one message to the single address in its To header. Returns the Message-ID."""
+        to_addr = msg["To"]
+        if self._conn is None:
+            self.connect()
+        try:
+            refused = self._conn.send_message(msg, to_addrs=[_bare(to_addr)])
+        except smtplib.SMTPRecipientsRefused as exc:
+            codes = [code for code, _ in exc.recipients.values()]
+            temporary = bool(codes) and all(400 <= c < 500 for c in codes)
+            error_cls = TemporarySendError if temporary else PermanentSendError
+            raise error_cls(_refused_text(exc.recipients)) from exc
+        except smtplib.SMTPSenderRefused as exc:
+            self.close()
+            raise _classify(exc.smtp_code, _smtp_err_text(exc)) from exc
+        except smtplib.SMTPDataError as exc:
+            raise _classify(exc.smtp_code, _smtp_err_text(exc)) from exc
+        except smtplib.SMTPServerDisconnected as exc:
+            self._conn = None
+            raise TemporarySendError(f"Server disconnected: {exc}") from exc
+        except smtplib.SMTPResponseException as exc:
+            self.close()
+            raise _classify(exc.smtp_code, _smtp_err_text(exc)) from exc
+        except (smtplib.SMTPException, OSError, socket.timeout) as exc:
+            self.close()
+            raise TemporarySendError(str(exc) or exc.__class__.__name__) from exc
+        if refused:
+            raise PermanentSendError(_refused_text(refused))
+        return msg["Message-ID"]
+
+
+def test_connection(config: SmtpConfig) -> None:
+    sender = SmtpSender(config, timeout=20)
+    try:
+        conn = sender.connect()
+        conn.noop()
+    finally:
+        sender.close()
+
+
+def _bare(addr: str) -> str:
+    from email.utils import parseaddr
+    return parseaddr(addr)[1]
+
+
+def _classify(code: int, text: str) -> Exception:
+    if code and 400 <= code < 500:
+        return TemporarySendError(text)
+    return PermanentSendError(text)
+
+
+def _smtp_err_text(exc, hint: str = "") -> str:
+    code = getattr(exc, "smtp_code", None)
+    raw = getattr(exc, "smtp_error", b"")
+    msg = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw or "")
+    msg = " ".join(msg.split())
+    base = (f"{code} {msg}".strip() if code else msg) or str(exc)
+    return f"{hint} ({base})" if hint else base
+
+
+def _refused_text(recipients: dict) -> str:
+    parts = []
+    for addr, (code, resp) in recipients.items():
+        resp = resp.decode(errors="replace") if isinstance(resp, bytes) else str(resp)
+        parts.append(f"{addr}: {code} {' '.join(resp.split())}")
+    return "Recipient refused - " + "; ".join(parts)
+
+
+def _wrap_html(body: str) -> str:
+    return (
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"></head>"
+        "<body style=\"margin:0;padding:0;\">"
+        "<div style=\"font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.6;color:#1f2937;"
+        "max-width:640px;margin:0 auto;padding:24px;\">"
+        f"{body}</div></body></html>"
+    )
+
+
+def mark_verified(user_id: int):
+    row = db.session.query(SmtpSettings).filter_by(user_id=user_id).first()
+    if row:
+        row.verified_at = utcnow()
+        db.session.commit()
