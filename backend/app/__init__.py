@@ -64,6 +64,9 @@ def _check_secrets(app: Flask):
         for key in ("SECRET_KEY", "JWT_SECRET_KEY"):
             if len(app.config.get(key) or "") < 32:
                 raise RuntimeError(f"{key} must be set to a random value of at least 32 characters in production")
+        if app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite"):
+            raise RuntimeError("DATABASE_URL must point to PostgreSQL (e.g. Supabase) in production; "
+                               "refusing to store production data in a local SQLite file")
         if app.config["FRONTEND_URL"].startswith("http://localhost"):
             logging.getLogger(__name__).warning("FRONTEND_URL is still localhost: CORS will block the deployed frontend")
 
