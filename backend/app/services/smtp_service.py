@@ -1,7 +1,11 @@
 """SMTP delivery. Every message is addressed to exactly ONE recipient (no CC / BCC)."""
+import errno
+import json
 import smtplib
 import socket
 import ssl
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid, formatdate
@@ -19,15 +23,26 @@ class SmtpConfig:
     port: int
     username: str
     password: str
-    security: str  # starttls | ssl | none
+    security: str  # starttls | ssl | none | brevo (HTTPS API, password = API key)
     sender_name: str
     sender_email: str
     daily_limit: int
     source: str
 
     @property
+    def is_api(self) -> bool:
+        return self.security == BREVO
+
+    @property
     def is_complete(self) -> bool:
+        if self.is_api:
+            return bool(self.password and self.sender_email)
         return bool(self.host and self.port and self.sender_email and (self.username == "" or self.password))
+
+
+BREVO = "brevo"
+BREVO_HOST = "api.brevo.com"
+BREVO_API = "https://api.brevo.com/v3"
 
 
 class TemporarySendError(Exception):
@@ -86,6 +101,10 @@ class SmtpSender:
 
     def connect(self):
         c = self.config
+        if c.is_api:
+            _brevo_request(c.password, "GET", "/account", timeout=self.timeout)
+            self._conn = _API_CONNECTION
+            return self._conn
         try:
             if c.security == "ssl":
                 conn = smtplib.SMTP_SSL(c.host, c.port, timeout=self.timeout, context=ssl.create_default_context())
@@ -100,11 +119,14 @@ class SmtpSender:
         except smtplib.SMTPAuthenticationError as exc:
             raise SmtpAuthError(_smtp_err_text(exc, "Authentication failed. For Gmail use a 16-character App Password.")) from exc
         except (smtplib.SMTPException, OSError, socket.timeout, ssl.SSLError) as exc:
-            raise SmtpConnectError(f"Could not connect to {c.host}:{c.port} - {exc}") from exc
+            raise SmtpConnectError(_connect_error_text(c, exc)) from exc
         self._conn = conn
         return conn
 
     def close(self):
+        if self._conn is _API_CONNECTION:
+            self._conn = None
+            return
         if self._conn is not None:
             try:
                 self._conn.quit()
@@ -139,6 +161,8 @@ class SmtpSender:
     def send(self, msg: EmailMessage) -> str:
         """Send one message to the single address in its To header. Returns the Message-ID."""
         to_addr = msg["To"]
+        if self.config.is_api:
+            return _brevo_send(self.config.password, msg, timeout=self.timeout)
         if self._conn is None:
             self.connect()
         try:
@@ -171,7 +195,8 @@ def test_connection(config: SmtpConfig) -> None:
     sender = SmtpSender(config, timeout=20)
     try:
         conn = sender.connect()
-        conn.noop()
+        if not config.is_api:
+            conn.noop()
     finally:
         sender.close()
 
@@ -220,3 +245,86 @@ def mark_verified(user_id: int):
     if row:
         row.verified_at = utcnow()
         db.session.commit()
+
+
+# --- Connection error wording ------------------------------------------------------------------
+
+_BLOCKED_HINT = ("Outgoing SMTP looks blocked by the server's host (Render's free plan blocks ports 25, 465 "
+                 "and 587). Choose \"Brevo (HTTPS API)\" in SMTP settings, or move the backend to a paid plan.")
+
+
+def _connect_error_text(c: SmtpConfig, exc: BaseException) -> str:
+    """socket.create_connection reports the FIRST address's error (often an IPv6 'Network is unreachable')
+    even when the IPv4 attempt timed out, so name the likely cause instead of the raw errno."""
+    blocked = isinstance(exc, (socket.timeout, TimeoutError)) or \
+        (isinstance(exc, OSError) and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT))
+    text = f"Could not connect to {c.host}:{c.port} - {exc}"
+    return f"{text}. {_BLOCKED_HINT}" if blocked else text
+
+
+# --- Brevo transactional email over HTTPS ------------------------------------------------------
+
+class _ApiConnection:
+    def noop(self):
+        return 250
+
+
+_API_CONNECTION = _ApiConnection()
+
+
+def _brevo_request(api_key: str, method: str, path: str, payload: dict | None = None, timeout: int = 30) -> dict:
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(f"{BREVO_API}{path}", data=data, method=method, headers={
+        "api-key": api_key, "accept": "application/json", "content-type": "application/json",
+        "user-agent": "Sendwise/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            body = res.read()
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read() or b"{}")
+        except ValueError:
+            detail = {}
+        message = " ".join(str(detail.get("message") or exc.reason or "").split())
+        code = exc.code
+        text = f"Brevo {code}: {message}".strip(": ")
+        if code == 401:
+            raise SmtpAuthError(f"Brevo rejected the API key. Create a new key in Brevo > SMTP & API > API keys. ({text})") from exc
+        if code == 403 and "ip" in message.lower():
+            raise SmtpAuthError(f"{text}. In Brevo > Security > Authorised IPs, deactivate IP blocking "
+                                "(Render's outgoing IPs change).") from exc
+        if code in (402, 403):
+            raise SmtpAuthError(text) from exc
+        if code == 400 and "sender" in message.lower():
+            raise SmtpAuthError(f"{text}. Add and verify this sender address in Brevo > Senders, domains & "
+                                "dedicated IPs > Senders.") from exc
+        if code == 429 or code >= 500:
+            raise TemporarySendError(text) from exc
+        raise PermanentSendError(text) from exc
+    except (urllib.error.URLError, OSError, socket.timeout) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise SmtpConnectError(f"Could not reach Brevo ({BREVO_HOST}) - {reason}") from exc
+
+
+def _brevo_send(api_key: str, msg: EmailMessage, timeout: int = 30) -> str:
+    from email.utils import parseaddr
+    from_name, from_email = parseaddr(msg["From"])
+    to_name, to_email = parseaddr(msg["To"])
+    html_part, text_part = msg.get_body(("html",)), msg.get_body(("plain",))
+    payload = {
+        "sender": {"email": from_email, **({"name": from_name} if from_name else {})},
+        "to": [{"email": to_email, **({"name": to_name} if to_name else {})}],  # exactly one recipient
+        "subject": str(msg["Subject"] or ""),
+        "headers": {"List-Unsubscribe": str(msg["List-Unsubscribe"])} if msg["List-Unsubscribe"] else {},
+    }
+    if html_part is not None:
+        payload["htmlContent"] = html_part.get_content()
+    if text_part is not None and text_part.get_content().strip():
+        payload["textContent"] = text_part.get_content()
+    if "htmlContent" not in payload and "textContent" not in payload:
+        payload["textContent"] = " "
+    if msg["Reply-To"]:
+        payload["replyTo"] = {"email": parseaddr(msg["Reply-To"])[1]}
+    result = _brevo_request(api_key, "POST", "/smtp/email", payload, timeout=timeout)
+    return result.get("messageId") or msg["Message-ID"]
