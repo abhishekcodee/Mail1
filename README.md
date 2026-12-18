@@ -8,7 +8,7 @@ uses CC or BCC. Every email's status is tracked.
 |---|---|
 | Frontend | React 19 + Vite + Tailwind CSS 4 (Tiptap rich-text editor, Recharts) |
 | Backend | Python 3.12 · Flask REST API · SQLAlchemy 2 · Alembic migrations · JWT auth |
-| Database | PostgreSQL (Supabase) in production · SQLite for local development |
+| Database | PostgreSQL (Neon or Supabase) in production · SQLite for local development |
 | Email | Gmail SMTP with an App Password (any SMTP server works) |
 | Hosting | Vercel (frontend) · Render (backend) |
 
@@ -122,6 +122,21 @@ Run the tests: `pip install -r requirements-dev.txt` then `python -m pytest`.
    - Sender email: the same address (or a verified alias)
 4. Click **Save settings**, then **Test connection**, then send a test email to yourself.
 5. Start with a **small list of your own addresses** before sending a real campaign.
+
+---
+
+## Live deployment
+
+| Part | URL / service |
+|---|---|
+| App (Vercel) | <https://mail1-frontend.vercel.app> |
+| App (Render static site, same backend) | <https://sendwise-tj31.onrender.com> |
+| Backend API (Render `sendwise-api`) | <https://sendwise-api.onrender.com> · health: `/api/health` |
+| Database | Neon PostgreSQL (`neon-bistre-basket`, pooled connection in Render's `DATABASE_URL`) |
+
+The Vercel site forwards `/api/*` to the Render backend (see `frontend/vercel.json`), so it works
+without `VITE_API_URL`. The backend allows the Vercel origin through `CORS_EXTRA_ORIGINS`.
+Credentials live only in Render's environment settings, never in this repository.
 
 ---
 
